@@ -20,6 +20,7 @@ type Config struct {
 	DiscoveryInterval     time.Duration
 	ResponseHeaderTimeout time.Duration
 	APIKey                string
+	APIKeyFile            string
 	ClientKeys            []string
 	ClientKeysFile        string
 	ProtectRead           bool

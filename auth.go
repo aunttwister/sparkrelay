@@ -98,6 +98,30 @@ func PresentedToken(r *http.Request) string {
 	return ""
 }
 
+// ResolveUpstreamKey resolves the credential the relay presents to the engine,
+// in order: explicit flag, then a file, then the environment. A file is the
+// preferred shape in production: a flag lands in the compose file and in `ps`,
+// and an environment variable still shows in `docker inspect`, while a file
+// mounted read-only is visible only to the process.
+func ResolveUpstreamKey(explicit, file string) (string, error) {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v, nil
+	}
+	if file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("read api key file: %w", err)
+		}
+		// A trailing newline is normal in a file and must not become part of
+		// the key, or every request fails with a credential that looks right.
+		if v := strings.TrimSpace(string(b)); v != "" {
+			return v, nil
+		}
+		return "", fmt.Errorf("api key file %s is empty", file)
+	}
+	return strings.TrimSpace(os.Getenv("SPARKRELAY_API_KEY")), nil
+}
+
 // LoadClientKeys resolves the accepted keys from all sources, in order:
 // explicit flags, then the environment, then a file. Duplicates collapse.
 func LoadClientKeys(explicit []string, file string) ([]string, error) {

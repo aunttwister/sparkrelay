@@ -43,7 +43,9 @@ func main() {
 	flag.DurationVar(&cfg.ResponseHeaderTimeout, "response-header-timeout", 0,
 		"upstream response header timeout; 0 disables (recommended for LLM prefill)")
 	flag.StringVar(&cfg.APIKey, "api-key", "",
-		"credential this relay presents to the engine; empty forwards no credential at all once inbound auth is on")
+		"credential this relay presents to the engine; prefer -api-key-file in production")
+	flag.StringVar(&cfg.APIKeyFile, "api-key-file", "",
+		"file holding the engine credential, read once at startup (0600, mounted read-only)")
 	flag.Func("client-key", "key a caller may present (repeatable); enables inbound authentication",
 		func(v string) error { cfg.ClientKeys = append(cfg.ClientKeys, v); return nil })
 	flag.StringVar(&cfg.ClientKeysFile, "client-keys-file", "",
@@ -67,6 +69,13 @@ func main() {
 		level = slog.LevelInfo
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	upstream, err := ResolveUpstreamKey(cfg.APIKey, cfg.APIKeyFile)
+	if err != nil {
+		log.Error("cannot load upstream credential", "err", err)
+		os.Exit(2)
+	}
+	cfg.APIKey = upstream
 
 	keys, err := LoadClientKeys(cfg.ClientKeys, cfg.ClientKeysFile)
 	if err != nil {
