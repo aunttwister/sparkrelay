@@ -61,10 +61,10 @@ func TestSuccessIsByteIdentical(t *testing.T) {
 		t.Errorf("body changed:\n got %q\nwant %q", rec.Body.String(), payload)
 	}
 	// A successful response carries no refusal vocabulary.
-	if got := rec.Header().Get("X-ZGX-Refusal"); got != "" {
-		t.Errorf("success must not carry X-ZGX-Refusal, got %q", got)
+	if got := rec.Header().Get(HeaderRefusal); got != "" {
+		t.Errorf("success must not carry X-SparkRelay-Refusal, got %q", got)
 	}
-	if rec.Header().Get("X-SparkRelay-Version") == "" {
+	if rec.Header().Get(HeaderVersion) == "" {
 		t.Error("version header missing")
 	}
 }
@@ -86,10 +86,10 @@ func TestTranslatesBusyRefusal(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("status %d", rec.Code)
 	}
-	if got := rec.Header().Get("X-ZGX-Refusal"); got != string(ClassMaxInflight) {
+	if got := rec.Header().Get(HeaderRefusal); got != string(ClassMaxInflight) {
 		t.Errorf("class = %q", got)
 	}
-	if got := rec.Header().Get("X-ZGX-Refusal-Dynamic"); got != "true" {
+	if got := rec.Header().Get(HeaderRefusalDynamic); got != "true" {
 		t.Errorf("dynamic = %q", got)
 	}
 	ra := rec.Header().Get("Retry-After")
@@ -115,7 +115,7 @@ func TestMemoryPressureStays503(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", rec.Code)
 	}
-	if got := rec.Header().Get("X-ZGX-Refusal"); got != string(ClassMemoryPressure) {
+	if got := rec.Header().Get(HeaderRefusal); got != string(ClassMemoryPressure) {
 		t.Errorf("class = %q", got)
 	}
 }
@@ -155,7 +155,7 @@ func TestDeadBackendFailsClosed(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", rec.Code)
 	}
-	if got := rec.Header().Get("X-ZGX-Refusal"); got != string(ClassEngineUnavailable) {
+	if got := rec.Header().Get(HeaderRefusal); got != string(ClassEngineUnavailable) {
 		t.Errorf("class = %q", got)
 	}
 	var payload map[string]any
@@ -181,7 +181,7 @@ func TestPreflightRefusesUnknownModel(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
-	if got := rec.Header().Get("X-ZGX-Refusal"); got != string(ClassModelAbsent) {
+	if got := rec.Header().Get(HeaderRefusal); got != string(ClassModelAbsent) {
 		t.Errorf("class = %q", got)
 	}
 }
@@ -224,7 +224,7 @@ func TestPreflightMaxTokensCap(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
 	}
-	if got := rec.Header().Get("X-ZGX-Refusal"); got != string(ClassInvalidRequest) {
+	if got := rec.Header().Get(HeaderRefusal); got != string(ClassInvalidRequest) {
 		t.Errorf("class = %q", got)
 	}
 }

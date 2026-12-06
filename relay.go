@@ -16,6 +16,15 @@ import (
 	"time"
 )
 
+// Published header names. These ARE the public contract, so they are defined
+// once here and never written as literals: the product is sparkRelay, and a
+// hardware name must never leak into a header a consumer depends on.
+const (
+	HeaderRefusal        = "X-SparkRelay-Refusal"
+	HeaderRefusalDynamic = "X-SparkRelay-Refusal-Dynamic"
+	HeaderVersion        = "X-SparkRelay-Version"
+)
+
 // Relay is the HTTP surface: the proxy, the capacity endpoint, and the relay's
 // own metrics.
 type Relay struct {
@@ -97,14 +106,14 @@ func (r *Relay) rewrite(pr *httputil.ProxyRequest) {
 	if r.cfg.APIKey != "" {
 		pr.Out.Header.Set("Authorization", "Bearer "+r.cfg.APIKey)
 	}
-	pr.Out.Header.Set("X-SparkRelay-Version", Version)
+	pr.Out.Header.Set(HeaderVersion, Version)
 }
 
 // modifyResponse is where translation happens. It is deliberately narrow: on a
 // success it does not touch the body at all, so a healthy completion is
 // byte-identical to talking to the engine directly.
 func (r *Relay) modifyResponse(resp *http.Response) error {
-	resp.Header.Set("X-SparkRelay-Version", Version)
+	resp.Header.Set(HeaderVersion, Version)
 
 	if resp.StatusCode < 400 {
 		return nil
@@ -130,9 +139,9 @@ func (r *Relay) modifyResponse(resp *http.Response) error {
 		retry = RetryAfter(class, snap, 0, r.cfg.RetryAfterMax)
 	}
 
-	resp.Header.Set("X-ZGX-Refusal", string(class))
-	resp.Header.Set("X-ZGX-Relay-Version", Version)
-	resp.Header.Set("X-ZGX-Refusal-Dynamic", strconv.FormatBool(class.Dynamic()))
+	resp.Header.Set(HeaderRefusal, string(class))
+	resp.Header.Set(HeaderVersion, Version)
+	resp.Header.Set(HeaderRefusalDynamic, strconv.FormatBool(class.Dynamic()))
 	if retry > 0 {
 		resp.Header.Set("Retry-After", strconv.Itoa(retry))
 	}
@@ -160,8 +169,8 @@ func (r *Relay) errorHandler(w http.ResponseWriter, req *http.Request, err error
 
 	body := []byte(`{"error":{"code":"engine_unavailable","message":"the inference engine is unreachable"}}`)
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-ZGX-Refusal", string(ClassEngineUnavailable))
-	w.Header().Set("X-ZGX-Relay-Version", Version)
+	w.Header().Set(HeaderRefusal, string(ClassEngineUnavailable))
+	w.Header().Set(HeaderVersion, Version)
 	w.Header().Set("Retry-After", "5")
 	w.WriteHeader(http.StatusBadGateway)
 	_, _ = w.Write(body)
@@ -184,9 +193,9 @@ func (r *Relay) refuse(w http.ResponseWriter, class Class, detail string,
 	body, _ := json.Marshal(payload)
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-ZGX-Refusal", string(class))
-	w.Header().Set("X-ZGX-Relay-Version", Version)
-	w.Header().Set("X-ZGX-Refusal-Dynamic", "false")
+	w.Header().Set(HeaderRefusal, string(class))
+	w.Header().Set(HeaderVersion, Version)
+	w.Header().Set(HeaderRefusalDynamic, "false")
 	for k, v := range extra {
 		w.Header().Set(k, v)
 	}

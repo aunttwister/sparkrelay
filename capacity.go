@@ -105,7 +105,7 @@ func (r *Relay) capacity(w http.ResponseWriter, req *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-ZGX-Relay-Version", Version)
+	w.Header().Set(HeaderVersion, Version)
 	w.Header().Set("Cache-Control", "no-store")
 	if !snap.HasEngine {
 		w.WriteHeader(http.StatusServiceUnavailable)

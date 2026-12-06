@@ -12,7 +12,7 @@ resident memory, including its metric sampler.
         │                            │                           │
         ├── POST /v1/chat/completions ──▶ proxy ─────────────────▶│
         │                            │                           │
-        │◀── 429 + X-ZGX-Refusal: max_inflight ──────────────────┤
+        │◀── 429 + X-SparkRelay-Refusal: max_inflight ──────────────────┤
         │                            │                           │
         ├── GET /v1/capacity ────────▶│  (answered from a 1 Hz
         │◀── lanes, queue, prefill ───┤   in-memory snapshot)
@@ -37,10 +37,10 @@ breach.
 sparkRelay replaces the sentence with a header:
 
 ```
-X-ZGX-Refusal: max_inflight
-X-ZGX-Refusal-Dynamic: true
+X-SparkRelay-Refusal: max_inflight
+X-SparkRelay-Refusal-Dynamic: true
 Retry-After: 34
-X-ZGX-Relay-Version: 1.2.0
+X-SparkRelay-Version: 1.2.0
 ```
 
 ## The one rule
@@ -75,7 +75,7 @@ docker run -d --name sparkrelay \
 ```
 
 Point your client at `http://host:18301/v1` instead of the engine directly, and
-read `X-ZGX-Refusal` from any error response.
+read `X-SparkRelay-Refusal` from any error response.
 
 ```bash
 curl -s localhost:18301/v1/capacity | jq
@@ -205,6 +205,14 @@ actually appear in the scrape.
 
 Adding an engine means adding one struct literal. Nothing else changes.
 
+**Host metrics are not tied to any vendor either.** `--host-metrics` is scanned for a
+fixed list of candidate names, first match wins:
+`zgx_unified_memory_available_bytes`, `node_memory_MemAvailable_bytes`,
+`host_memory_available_bytes` — and the matching total/swap names alongside. A plain
+`node_exporter` works with no configuration; an exporter with unusual names reports the
+`host` block as `null` and everything else keeps working. The `zgx_*` entries are simply
+the names one exporter happened to choose, not a dependency of the relay.
+
 ## Design notes
 
 **The hot path never parses metrics.** A 1 Hz sampler folds the engine's and the
@@ -237,8 +245,8 @@ cycle, its token and its uptime into the critical path of every completion.
 | situation | what the caller sees |
 |---|---|
 | engine healthy, request served | unmodified response, plus `X-SparkRelay-Version` |
-| engine refuses | engine's body verbatim, plus `X-ZGX-Refusal` and `Retry-After` |
-| engine unreachable | `502`, `X-ZGX-Refusal: engine_unavailable` |
+| engine refuses | engine's body verbatim, plus `X-SparkRelay-Refusal` and `Retry-After` |
+| engine unreachable | `502`, `X-SparkRelay-Refusal: engine_unavailable` |
 | relay's metric scrape fails | nothing — capacity fields go stale/`null`; requests unaffected |
 | model provably not served | `404`, `model_absent`, refused before the wire |
 | `max_tokens` over cap | `400`, `invalid_request`, refused before the wire |
