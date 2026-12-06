@@ -25,6 +25,11 @@ const (
 	ClassEngineUnavailable Class = "engine_unavailable"
 	ClassInvalidRequest    Class = "invalid_request"
 	ClassUpstreamError     Class = "upstream_error"
+	// ClassUnauthorized is the only class the relay may raise about a state
+	// rather than a fact about the request body: the engine never sees the
+	// request, so it cannot answer for it. It is not dynamic — the same
+	// credential fails identically on retry; the caller must change something.
+	ClassUnauthorized Class = "unauthorized"
 )
 
 // KnownClasses is the set consumers may rely on.
@@ -32,6 +37,7 @@ var KnownClasses = []Class{
 	ClassMaxInflight, ClassMemoryPressure, ClassAdmissionCap, ClassRateLimited,
 	ClassEngineDraining, ClassPromptTooLarge, ClassModelAbsent,
 	ClassEngineUnavailable, ClassInvalidRequest, ClassUpstreamError,
+	ClassUnauthorized,
 }
 
 // Dynamic reports whether a class describes a momentary state (the engine is the
@@ -63,6 +69,8 @@ func (c Class) Status() int {
 		return 502
 	case ClassInvalidRequest:
 		return 400
+	case ClassUnauthorized:
+		return 401
 	}
 	return 502
 }

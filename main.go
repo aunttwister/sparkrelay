@@ -43,7 +43,13 @@ func main() {
 	flag.DurationVar(&cfg.ResponseHeaderTimeout, "response-header-timeout", 0,
 		"upstream response header timeout; 0 disables (recommended for LLM prefill)")
 	flag.StringVar(&cfg.APIKey, "api-key", "",
-		"bearer key sent upstream; empty passes the caller's Authorization through")
+		"credential this relay presents to the engine; empty forwards no credential at all once inbound auth is on")
+	flag.Func("client-key", "key a caller may present (repeatable); enables inbound authentication",
+		func(v string) error { cfg.ClientKeys = append(cfg.ClientKeys, v); return nil })
+	flag.StringVar(&cfg.ClientKeysFile, "client-keys-file", "",
+		"file of caller keys, one per line, # comments; combined with -client-key and SPARKRELAY_CLIENT_KEYS")
+	flag.BoolVar(&cfg.ProtectRead, "protect-read", false,
+		"require a key for /v1/capacity and /metrics as well; default leaves them public")
 	flag.Int64Var(&cfg.MaxBodyBytes, "max-body-bytes", 8<<20,
 		"maximum request body size in bytes")
 	flag.IntVar(&cfg.MaxTokensCap, "max-tokens-cap", 0,
@@ -62,6 +68,13 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
+	keys, err := LoadClientKeys(cfg.ClientKeys, cfg.ClientKeysFile)
+	if err != nil {
+		log.Error("cannot load caller keys", "err", err)
+		os.Exit(2)
+	}
+	cfg.ClientKeys = keys
+
 	if err := cfg.Validate(); err != nil {
 		log.Error("invalid configuration", "err", err)
 		os.Exit(2)
@@ -77,6 +90,18 @@ func main() {
 	if err != nil {
 		log.Error("cannot build relay", "err", err)
 		os.Exit(1)
+	}
+
+	// Configuration mistakes that would be invisible at runtime.
+	if !relay.auth.Enabled() {
+		log.Warn("inbound authentication is OFF: any client that can reach this " +
+			"port may use the engine; enable it with -client-key or SPARKRELAY_CLIENT_KEYS")
+	} else if cfg.APIKey == "" {
+		log.Warn("caller keys are configured but no upstream credential is: caller " +
+			"credentials are stripped and nothing is forwarded to the engine")
+	}
+	for _, n := range relay.auth.ShortKeys() {
+		log.Warn("accepted key is short enough to guess", "length", n, "minimum_advised", MinKeyLength)
 	}
 
 	srv := &http.Server{
@@ -97,7 +122,9 @@ func main() {
 	}()
 
 	log.Info("sparkRelay listening",
-		"addr", cfg.Listen, "backend", cfg.Backend, "adapter", cfg.Adapter, "version", Version)
+		"addr", cfg.Listen, "backend", cfg.Backend, "adapter", cfg.Adapter,
+		"version", Version, "caller_keys", relay.auth.Count(),
+		"read_endpoints_protected", cfg.ProtectRead)
 
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("serve", "err", err)

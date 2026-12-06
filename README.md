@@ -83,7 +83,7 @@ curl -s localhost:18301/v1/capacity | jq
 
 ## The vocabulary
 
-These ten classes are the public contract. A consumer that has never heard of a
+These eleven classes are the public contract. A consumer that has never heard of a
 class still knows what to do with one, because **unknown classes mean "fail over,
 do not retry, do not queue"**.
 
@@ -99,6 +99,13 @@ do not retry, do not queue"**.
 | `engine_unavailable` | relay could not reach the engine | 502 | no |
 | `invalid_request` | malformed, unauthorised, or over the configured cap | 400 | no |
 | `upstream_error` | the engine failed for a reason this relay does not classify | 502 | no |
+| `unauthorized` | the caller presented no valid key; the engine never saw the request | 401 | no |
+
+`unauthorized` is the one refusal the relay makes about something other than the
+request body, and it is the only one it can honestly claim: the engine never
+receives the request, so it can never answer for it. Every refusal carries
+`X-SparkRelay-Origin: relay` or `engine` so a caller knows whose problem it is —
+they have different owners and different fixes.
 
 **`dynamic` is the field that matters to a caller.** A dynamic refusal means the
 condition may pass — waiting is a legitimate strategy, and `Retry-After` says for
@@ -181,7 +188,10 @@ what it fronts, or what that engine calls its metrics.
 | `--sample-interval` | `1s` | metrics sampling interval |
 | `--discovery-interval` | `60s` | how often to re-read the engine's model list |
 | `--response-header-timeout` | `0` | upstream header timeout; `0` disables (recommended) |
-| `--api-key` | *(unset)* | bearer token sent upstream; unset passes the caller's through |
+| `--api-key` | *(unset)* | credential the relay presents to the engine |
+| `--client-key` | *(unset)* | key a caller may present; repeatable, enables inbound auth |
+| `--client-keys-file` | *(unset)* | file of caller keys, one per line, `#` comments |
+| `--protect-read` | `false` | require a key for `/v1/capacity` and `/metrics` too |
 | `--max-body-bytes` | `8388608` | maximum request body size |
 | `--max-tokens-cap` | `0` | refuse `max_tokens` above this; `0` disables |
 | `--retry-after-max` | `120` | upper bound for a computed `Retry-After` |
@@ -189,7 +199,58 @@ what it fronts, or what that engine calls its metrics.
 | `--trace` | `false` | log every refusal at info level |
 
 Other endpoints: `GET /healthz` (is the snapshot fresh?), `GET /metrics`
-(Prometheus: refusals by class, in-flight, upstream errors, snapshot age).
+(Prometheus: refusals by class, in-flight, upstream errors, snapshot age, auth
+failures).
+
+## Authentication
+
+The relay sits between callers and an engine, so it is the right place to hold
+the engine's credential. Two different keys, two different jobs:
+
+- **caller → relay**: `--client-key`, repeatable, or `--client-keys-file`, or
+  `SPARKRELAY_CLIENT_KEYS` (comma-separated). Any configured key enables the
+  gate. **With no keys configured the gate is open** and the relay logs a
+  warning at startup — fronting an engine that authenticates on its own is a
+  legitimate deployment, so it is not an error, but it is never silent.
+- **relay → engine**: `--api-key`. Once inbound auth is on, the caller's
+  credential is **stripped before proxying** and this one is injected instead.
+  That is the point of putting the relay there: the engine's key exists in one
+  place, the relay's key exists in another, and revoking one does not require
+  touching the other.
+
+Both header shapes are accepted from callers, because the ecosystems disagree:
+`Authorization: Bearer <key>` (OpenAI-style clients) and `x-api-key: <key>`
+(the LCP pipeline). A `Basic` or other scheme is **not** accepted — treating an
+unrecognised `Authorization` header as valid would be authentication by header
+presence.
+
+Keys are stored as SHA-256 digests and compared with `subtle.ConstantTimeCompare`,
+so comparison time does not depend on how much of the key matched, and the
+plaintext is not retained in memory. `/healthz` stays public — a probe that needs
+a credential gets its credential copied everywhere. `/v1/capacity` and `/metrics`
+stay public by default because they carry no credential and aggregating them is
+what monitoring does; `--protect-read` closes them.
+
+```bash
+sparkrelay   --backend http://127.0.0.1:18300   --api-key "$ENGINE_KEY"   --client-keys-file /etc/sparkrelay/clients   # 0600, one key per line
+```
+
+A rejected request gets `401` with the same typed vocabulary as everything else:
+
+```
+HTTP/1.1 401 Unauthorized
+X-SparkRelay-Refusal: unauthorized
+X-SparkRelay-Refusal-Dynamic: false
+X-SparkRelay-Origin: relay
+X-SparkRelay-Version: 0.2.0
+WWW-Authenticate: Bearer realm="sparkrelay"
+
+{"error":{"code":"unauthorized","type":"sparkrelay_refusal","message":"..."}}
+```
+
+Failures are counted in `sparkrelay_auth_failures_total` and logged at most once
+per ten seconds, with the peer address and whether a credential was present —
+never the credential, and never a fragment of it.
 
 ## Adapters
 

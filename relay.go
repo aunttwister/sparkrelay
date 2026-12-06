@@ -23,6 +23,10 @@ const (
 	HeaderRefusal        = "X-SparkRelay-Refusal"
 	HeaderRefusalDynamic = "X-SparkRelay-Refusal-Dynamic"
 	HeaderVersion        = "X-SparkRelay-Version"
+	// HeaderOrigin says WHO decided a refusal, which matters because a caller
+	// retries an engine refusal and reports a relay refusal: they have different
+	// owners and different fixes.
+	HeaderOrigin = "X-SparkRelay-Origin"
 )
 
 // Relay is the HTTP surface: the proxy, the capacity endpoint, and the relay's
@@ -34,7 +38,11 @@ type Relay struct {
 	proxy   *httputil.ReverseProxy
 	backend *url.URL
 
+	auth *Authenticator
+
 	refusals      sync.Map // Class -> *int64
+	authFails     atomic.Int64
+	lastAuthLog   atomic.Int64
 	inflight      atomic.Int64
 	requests      atomic.Int64
 	upstreamFails atomic.Int64
@@ -48,7 +56,13 @@ func NewRelay(cfg Config, sampler *Sampler, log *slog.Logger) (*Relay, error) {
 		return nil, fmt.Errorf("parse backend: %w", err)
 	}
 
-	r := &Relay{cfg: cfg, sampler: sampler, log: log, backend: target}
+	r := &Relay{
+		cfg:     cfg,
+		sampler: sampler,
+		log:     log,
+		backend: target,
+		auth:    NewAuthenticator(cfg.ClientKeys),
+	}
 
 	r.proxy = &httputil.ReverseProxy{
 		// -1 disables buffering: token streams must reach the caller as they
@@ -72,10 +86,22 @@ func NewRelay(cfg Config, sampler *Sampler, log *slog.Logger) (*Relay, error) {
 }
 
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	switch req.URL.Path {
-	case "/healthz":
+	// The liveness probe is always public: a gate that cannot be health-checked
+	// without a credential is a gate that gets its credential put everywhere.
+	if req.URL.Path == "/healthz" {
 		r.healthz(w)
 		return
+	}
+
+	readOnly := req.URL.Path == "/metrics" || req.URL.Path == "/v1/capacity"
+	if r.auth.Enabled() && (!readOnly || r.cfg.ProtectRead) {
+		if !r.auth.Check(req) {
+			r.unauthorized(w, req)
+			return
+		}
+	}
+
+	switch req.URL.Path {
 	case "/metrics":
 		r.selfMetrics(w)
 		return
@@ -101,8 +127,14 @@ func (r *Relay) rewrite(pr *httputil.ProxyRequest) {
 	pr.Out.Host = r.backend.Host
 	pr.SetXForwarded()
 
-	// The caller's own key is passed through by default, so the relay never
-	// becomes a credential store. An explicit --api-key overrides it.
+	// A caller credential authenticates the caller to THIS relay. Forwarding it
+	// would give the engine a key it cannot revoke and would put two credentials
+	// on one request for the engine to choose between. So: strip, then inject
+	// the relay's own upstream credential if it has one.
+	if r.auth.Enabled() || r.cfg.APIKey != "" {
+		pr.Out.Header.Del("Authorization")
+		pr.Out.Header.Del("X-Api-Key")
+	}
 	if r.cfg.APIKey != "" {
 		pr.Out.Header.Set("Authorization", "Bearer "+r.cfg.APIKey)
 	}
@@ -141,6 +173,7 @@ func (r *Relay) modifyResponse(resp *http.Response) error {
 
 	resp.Header.Set(HeaderRefusal, string(class))
 	resp.Header.Set(HeaderVersion, Version)
+	resp.Header.Set(HeaderOrigin, "engine")
 	resp.Header.Set(HeaderRefusalDynamic, strconv.FormatBool(class.Dynamic()))
 	if retry > 0 {
 		resp.Header.Set("Retry-After", strconv.Itoa(retry))
@@ -171,6 +204,7 @@ func (r *Relay) errorHandler(w http.ResponseWriter, req *http.Request, err error
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set(HeaderRefusal, string(ClassEngineUnavailable))
 	w.Header().Set(HeaderVersion, Version)
+	w.Header().Set(HeaderOrigin, "relay")
 	w.Header().Set("Retry-After", "5")
 	w.WriteHeader(http.StatusBadGateway)
 	_, _ = w.Write(body)
@@ -195,6 +229,7 @@ func (r *Relay) refuse(w http.ResponseWriter, class Class, detail string,
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set(HeaderRefusal, string(class))
 	w.Header().Set(HeaderVersion, Version)
+	w.Header().Set(HeaderOrigin, "relay")
 	w.Header().Set(HeaderRefusalDynamic, "false")
 	for k, v := range extra {
 		w.Header().Set(k, v)
@@ -202,6 +237,49 @@ func (r *Relay) refuse(w http.ResponseWriter, class Class, detail string,
 	w.WriteHeader(class.Status())
 	_, _ = w.Write(body)
 	r.log.Debug("preflight refusal", "class", class, "detail", detail)
+}
+
+// unauthorized is the one refusal the relay is entitled to make about a
+// dynamic state, because nobody else can make it: the engine never sees the
+// request, so it can never answer for it.
+func (r *Relay) unauthorized(w http.ResponseWriter, req *http.Request) {
+	r.authFails.Add(1)
+	r.count(ClassUnauthorized)
+	r.logAuthFailure(req)
+
+	body := []byte(`{"error":{"code":"unauthorized","type":"sparkrelay_refusal",` +
+		`"message":"a valid API key is required; send Authorization: Bearer <key> or x-api-key: <key>"}}`)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(HeaderRefusal, string(ClassUnauthorized))
+	w.Header().Set(HeaderRefusalDynamic, "false")
+	w.Header().Set(HeaderOrigin, "relay")
+	w.Header().Set(HeaderVersion, Version)
+	w.Header().Set("WWW-Authenticate", `Bearer realm="sparkrelay"`)
+	w.WriteHeader(ClassUnauthorized.Status())
+	_, _ = w.Write(body)
+}
+
+// logAuthFailure reports at most one line per window. An unauthenticated
+// scanner would otherwise fill the log with its own noise and bury the one line
+// that matters; the counter keeps counting regardless.
+func (r *Relay) logAuthFailure(req *http.Request) {
+	const window = 10 * time.Second
+	now := time.Now().UnixNano()
+	last := r.lastAuthLog.Load()
+	if now-last < int64(window) {
+		return
+	}
+	if !r.lastAuthLog.CompareAndSwap(last, now) {
+		return
+	}
+	// Never the credential, and never a fragment of it: only whether one was
+	// presented at all.
+	r.log.Warn("rejected request without a valid key",
+		"remote", req.RemoteAddr,
+		"path", req.URL.Path,
+		"credential_present", PresentedToken(req) != "",
+		"auth_failures_total", r.authFails.Load())
 }
 
 func (r *Relay) count(c Class) {
@@ -218,8 +296,16 @@ func (r *Relay) healthz(w http.ResponseWriter) {
 	if !healthy {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
-	fmt.Fprintf(w, `{"ok":%t,"engine_seen":%t,"snapshot_age_seconds":%.1f,"version":%q}`,
-		healthy, snap.HasEngine, time.Since(snap.At).Seconds(), Version)
+	auth := "off"
+	if r.auth.Enabled() {
+		auth = "on"
+	}
+	read := "public"
+	if r.cfg.ProtectRead {
+		read = "protected"
+	}
+	fmt.Fprintf(w, `{"ok":%t,"engine_seen":%t,"snapshot_age_seconds":%.1f,"version":%q,"auth":%q,"read_endpoints":%q}`,
+		healthy, snap.HasEngine, time.Since(snap.At).Seconds(), Version, auth, read)
 }
 
 func (r *Relay) selfMetrics(w http.ResponseWriter) {
@@ -231,6 +317,10 @@ func (r *Relay) selfMetrics(w http.ResponseWriter) {
 		return true
 	})
 	snap := r.sampler.Snapshot()
+	fmt.Fprintf(w, "# HELP sparkrelay_auth_failures_total Rejected requests.\n# TYPE sparkrelay_auth_failures_total counter\n")
+	fmt.Fprintf(w, "sparkrelay_auth_failures_total %d\n", r.authFails.Load())
+	fmt.Fprintf(w, "# HELP sparkrelay_auth_keys Configured caller keys; 0 means the gate is open.\n# TYPE sparkrelay_auth_keys gauge\n")
+	fmt.Fprintf(w, "sparkrelay_auth_keys %d\n", r.auth.Count())
 	fmt.Fprintf(w, "# HELP sparkrelay_requests_total Requests received.\n# TYPE sparkrelay_requests_total counter\n")
 	fmt.Fprintf(w, "sparkrelay_requests_total %d\n", r.requests.Load())
 	fmt.Fprintf(w, "# HELP sparkrelay_inflight Requests in flight.\n# TYPE sparkrelay_inflight gauge\n")

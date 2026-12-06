@@ -20,6 +20,9 @@ type Config struct {
 	DiscoveryInterval     time.Duration
 	ResponseHeaderTimeout time.Duration
 	APIKey                string
+	ClientKeys            []string
+	ClientKeysFile        string
+	ProtectRead           bool
 	MaxBodyBytes          int64
 	MaxTokensCap          int
 	RetryAfterMax         int
