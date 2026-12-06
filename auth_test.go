@@ -264,3 +264,42 @@ func TestUnauthorizedIsNotDynamic(t *testing.T) {
 		t.Errorf("status = %d, want 401", ClassUnauthorized.Status())
 	}
 }
+
+func TestModelCatalogueIsReadableWithoutAKey(t *testing.T) {
+	var hits atomic.Int64
+	backend := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	})
+	r, _ := newTestRelay(t, backend, keyedConfig(testKey))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /v1/models should be readable without a key, got %d", rec.Code)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("GET /v1/models should have reached the engine once, got %d", hits.Load())
+	}
+
+	// A completion on the same path shape must not ride along. POST /v1/models
+	// is not a catalogue read, and it must still be gated.
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/models", strings.NewReader(`{}`))
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("POST /v1/models must stay gated, got %d", rec.Code)
+	}
+
+	// --protect-read closes the catalogue too.
+	closed, _ := newTestRelay(t, backend, func(c *Config) {
+		c.ClientKeys = []string{testKey}
+		c.ProtectRead = true
+	})
+	rec = httptest.NewRecorder()
+	closed.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("protected catalogue should be 401, got %d", rec.Code)
+	}
+}

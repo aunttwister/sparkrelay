@@ -93,7 +93,12 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	readOnly := req.URL.Path == "/metrics" || req.URL.Path == "/v1/capacity"
+	// A model catalogue is not an inference call: it carries no credential and
+	// no cost, and callers legitimately read it to discover what exists (LCP's
+	// model-identity poller does exactly this, without a key). Completions are
+	// never in this set.
+	readOnly := req.URL.Path == "/metrics" || req.URL.Path == "/v1/capacity" ||
+		(req.Method == http.MethodGet && req.URL.Path == "/v1/models")
 	if r.auth.Enabled() && (!readOnly || r.cfg.ProtectRead) {
 		if !r.auth.Check(req) {
 			r.unauthorized(w, req)
