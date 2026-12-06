@@ -52,13 +52,27 @@ func TestClassifyStatusFallback(t *testing.T) {
 		{429, ClassRateLimited},
 		{503, ClassAdmissionCap},
 		{400, ClassInvalidRequest},
-		{401, ClassInvalidRequest},
+		{401, ClassUnauthorized},
+		{403, ClassUnauthorized},
 		{500, ClassUpstreamError},
 	}
 	for _, c := range cases {
 		if got := Classify(c.status, []byte(`{}`)); got != c.want {
 			t.Errorf("Classify(%d) = %s, want %s", c.status, got, c.want)
 		}
+	}
+}
+
+// An engine 401 is the relay's own upstream credential, not the caller's body:
+// the caller credential never reaches the engine. It must never be published as
+// invalid_request (CUR-395 review D1).
+func TestEngine401IsOurCredentialNotTheCallersBody(t *testing.T) {
+	body := []byte(`{"error":{"message":"invalid api key"}}`)
+	if got := Classify(401, body); got != ClassUnauthorized {
+		t.Fatalf("engine 401 classed %s, want %s", got, ClassUnauthorized)
+	}
+	if Classify(401, nil) != ClassUnauthorized {
+		t.Fatal("empty-bodied 401 must still be unauthorized")
 	}
 }
 

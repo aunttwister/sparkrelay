@@ -160,18 +160,28 @@ What a caller needs to estimate a wait rather than discover one.
     "swap_free_bytes": 17060831232,
     "source": "exporter"
   },
-  "memory_guard": "off"
+  "memory_guard_declared": "off",
+  "memory_pressure_observed": 0
 }
 ```
 
-Two deliberate choices:
+Three deliberate choices:
 
 * **Unknown is `null`, never `0`.** A zero reads as "nothing available" and would
   make a well-behaved caller refuse work the engine would happily accept.
-* **`memory_guard` reports the engine-side governor state** (`armed` / `off` /
-  `unknown`) so that configuration drift is visible from the caller instead of
-  silent. The relay cannot read the engine's environment, so this is a flag you
-  set to match reality — and it will be wrong out loud, in one obvious place.
+* **Declared and observed are two different fields.** `memory_guard_declared` is
+  what the operator told the relay at startup (`--memory-guard`); a relay started
+  with `armed` keeps saying so after the governor is switched off underneath it.
+  `memory_pressure_observed` is the engine's own counter for the governor actually
+  refusing work — and it is `null`, not `0`, when the engine is unreachable. The
+  pair is what makes drift visible: `declared: armed` with
+  `observed: null` means "I cannot see the engine", and both fields present with
+  `observed` frozen at 0 means "the governor has never fired".
+* **A 401 from the engine is `unauthorized`, never `invalid_request`.** The relay
+  strips the caller's credential and injects its own, so the engine never sees the
+  caller's key; an engine 401 is always the relay's upstream credential. Publishing
+  it as `invalid_request` blamed every caller for a fault on this side and never
+  tripped a breaker.
 
 ## Configuration
 

@@ -147,7 +147,13 @@ func Classify(status int, body []byte) Class {
 	case status == 400:
 		return ClassInvalidRequest
 	case status == 401, status == 403:
-		return ClassInvalidRequest
+		// The relay strips the caller's credential and injects its own, so a
+		// 401 from the engine is never the caller's fault: it is the relay's
+		// upstream credential that is wrong, rotated or not mounted. Classing
+		// it invalid_request made a relay->engine credential fault look like
+		// every caller's bad body forever, and never tripped a breaker
+		// (CUR-395 review, defect D1).
+		return ClassUnauthorized
 	}
 	return ClassUpstreamError
 }

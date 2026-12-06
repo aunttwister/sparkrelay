@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -134,6 +135,56 @@ func TestUpstreamRetryAfterIsPreserved(t *testing.T) {
 	if got := rec.Header().Get("Retry-After"); got != "15" {
 		t.Errorf("engine Retry-After must be preserved, got %q", got)
 	}
+}
+
+// The prefill-aware Retry-After must actually reach the wire: a big prompt
+// behind a busy engine waits longer than a small one, which is the whole reason
+// the relay computes the value instead of sending a constant. This asserts the
+// ingress->modifyResponse wiring, not just the arithmetic in RetryAfter.
+func TestRetryAfterScalesWithThisRequestsPrefill(t *testing.T) {
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"max_inflight_exceeded","message":"too many in progress"}}`))
+	})
+	r, _ := newTestRelay(t, backend, nil)
+
+	r.sampler.mu.Lock()
+	r.sampler.snap = Snapshot{
+		At: time.Now(), Engine: "tensorfold", HasEngine: true,
+		HasLanes: true, LanesTotal: 8, LanesFree: 0,
+		Waiting:                4,
+		AvgRequestSeconds:      30,
+		PrefillTokensPerSecond: 1000, // a 40k-token prompt needs 40 s of prefill
+		Refusals:               map[string]float64{"max_inflight_exceeded": 1},
+	}
+	r.sampler.mu.Unlock()
+
+	send := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", rec.Code)
+		}
+		n, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+		if err != nil {
+			t.Fatalf("Retry-After = %q: %v", rec.Header().Get("Retry-After"), err)
+		}
+		return n
+	}
+
+	// A real preflight-passing body: served model, prompt padded to a size that
+	// changes the estimate materially.
+	pad := strings.Repeat("x", 120_000)
+	small := send(`{"model":"GLM-5.3-Flash-EXL3","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+	large := send(`{"model":"GLM-5.3-Flash-EXL3","max_tokens":8,"messages":[{"role":"user","content":"` + pad + `"}]}`)
+
+	if large <= small {
+		t.Fatalf("Retry-After did not scale with prompt size: small=%d large=%d", small, large)
+	}
+	t.Logf("Retry-After small=%ds large=%ds", small, large)
 }
 
 func TestDeadBackendFailsClosed(t *testing.T) {
@@ -307,8 +358,14 @@ func TestCapacityPayload(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("invalid JSON: %v", err)
 	}
-	if got["memory_guard"] != "off" {
-		t.Errorf("memory_guard = %v", got["memory_guard"])
+	if got["memory_guard_declared"] != "off" {
+		t.Errorf("memory_guard_declared = %v", got["memory_guard_declared"])
+	}
+	// Declared "off" while the engine records pressure refusals: the two fields
+	// exist precisely so this drift is visible.
+	if got["memory_pressure_observed"] != float64(0) {
+		t.Errorf("memory_pressure_observed = %v, want 0 on a reachable engine with no pressure refusals",
+			got["memory_pressure_observed"])
 	}
 	engine, ok := got["engine"].(map[string]any)
 	if !ok {

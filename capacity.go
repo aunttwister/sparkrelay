@@ -12,12 +12,22 @@ import (
 // Unknown values are null, never zero. A zero would read as "nothing available"
 // and would make a caller refuse work the engine would happily accept.
 type capacityPayload struct {
-	OK          bool        `json:"ok"`
-	Relay       relayInfo   `json:"relay"`
-	Engine      *engineInfo `json:"engine"`
-	Host        *hostInfo   `json:"host"`
-	MemoryGuard string      `json:"memory_guard"`
-	Warning     string      `json:"warning,omitempty"`
+	OK     bool        `json:"ok"`
+	Relay  relayInfo   `json:"relay"`
+	Engine *engineInfo `json:"engine"`
+	Host   *hostInfo   `json:"host"`
+	// MemoryGuardDeclared is what the operator TOLD the relay at startup
+	// (--memory-guard). It is a declaration, not an observation: a relay
+	// started with --memory-guard=armed keeps saying "armed" after the
+	// engine's governor has been switched off underneath it. Kept only so a
+	// caller can see the declaration it must not trust.
+	MemoryGuardDeclared string `json:"memory_guard_declared"`
+	// MemoryPressureObserved is the governor actually refusing requests,
+	// read from the engine's own refusal counter. Null when unknown (engine
+	// unreachable), never zero: a zero would claim "measured, no pressure"
+	// when nothing was measured.
+	MemoryPressureObserved *float64 `json:"memory_pressure_observed"`
+	Warning                string   `json:"warning,omitempty"`
 }
 
 type relayInfo struct {
@@ -65,10 +75,16 @@ func (r *Relay) capacity(w http.ResponseWriter, req *http.Request) {
 			Version:      Version,
 			SnapshotAgeS: round1(time.Since(snap.At).Seconds()),
 		},
-		MemoryGuard: r.cfg.MemoryGuard,
+		MemoryGuardDeclared: r.cfg.MemoryGuard,
 	}
 
 	if snap.HasEngine {
+		// Observed, not declared: the engine's own counter for the native
+		// memory governor refusing work. Absent counter means "no refusal
+		// recorded", which on a reachable engine is a measured zero.
+		v := snap.Refusals["memory_pressure"]
+		out.MemoryPressureObserved = ptr(v)
+
 		e := &engineInfo{
 			Adapter:         snap.Engine,
 			Running:         ptr(snap.Running),

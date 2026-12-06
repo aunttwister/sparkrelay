@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -122,6 +123,14 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Remember the request's size so a refusal's Retry-After can scale with
+	// this request's own prefill instead of with the queue alone. It is an
+	// estimate and is only ever used to choose a wait, never to refuse.
+	if req.ContentLength > 0 {
+		req = req.WithContext(context.WithValue(
+			req.Context(), ctxPromptTokens, estimatePromptTokens(req.ContentLength)))
+	}
+
 	r.inflight.Add(1)
 	defer r.inflight.Add(-1)
 	r.proxy.ServeHTTP(w, req)
@@ -171,9 +180,10 @@ func (r *Relay) modifyResponse(resp *http.Response) error {
 	r.count(class)
 
 	snap := r.sampler.Snapshot()
+	promptTokens, _ := resp.Request.Context().Value(ctxPromptTokens).(int)
 	retry := ParseRetryAfter(resp.Header.Get("Retry-After"))
 	if retry == 0 {
-		retry = RetryAfter(class, snap, 0, r.cfg.RetryAfterMax)
+		retry = RetryAfter(class, snap, promptTokens, r.cfg.RetryAfterMax)
 	}
 
 	resp.Header.Set(HeaderRefusal, string(class))
@@ -345,16 +355,23 @@ func boolFloat(b bool) string {
 	return "0"
 }
 
+// ctxPromptTokens carries this request's estimated prompt size from the
+// ingress to modifyResponse, which is the only place that knows a refusal's
+// class and therefore whether a prefill-aware wait matters.
+type ctxKey string
+
+const ctxPromptTokens ctxKey = "sparkrelay.prompt_tokens"
+
 // estimatePromptTokens is a cheap character-based estimate, used only to make
 // Retry-After scale with the request. It is never used to refuse anything: an
 // estimate must not be able to reject a valid request.
-func estimatePromptTokens(body []byte) int {
-	if len(body) == 0 {
+func estimatePromptTokens(bodyBytes int64) int {
+	if bodyBytes <= 0 {
 		return 0
 	}
 	// ~4 characters per token is close enough for a wait estimate across
 	// English, code and JSON boilerplate.
-	return len(body) / 4
+	return int(bodyBytes / 4)
 }
 
 func hasJSONContentType(req *http.Request) bool {
