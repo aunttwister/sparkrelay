@@ -32,20 +32,40 @@ jobs:
       - name: test
         run: go test -race -count=1 ./...
 
-      - name: build
-        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /dev/null .
+      # The target hardware is aarch64 (DGX Spark GB10), while CI runners are
+      # x86. An image that only builds for the runner proves nothing about the
+      # machine this is for, so cross-compile both targets explicitly. Pure Go
+      # with CGO_ENABLED=0 means this is a compile check, not an emulation run.
+      - name: cross-compile
+        run: |
+          for arch in amd64 arm64; do
+            echo "building linux/$arch"
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
+              go build -trimpath -ldflags="-s -w" -o /dev/null .
+          done
 
   image:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
       - name: build image
-        run: docker build --build-arg VERSION=ci -t sparkrelay:ci .
+        run: |
+          docker buildx build \
+            --platform ${{ matrix.platform }} \
+            --build-arg VERSION=ci \
+            --load \
+            -t sparkrelay:ci .
       - name: report size
         run: |
           size=$(docker image inspect sparkrelay:ci --format '{{.Size}}')
-          echo "image bytes: $size"
-          echo "image MiB: $((size / 1024 / 1024))"
+          echo "${{ matrix.platform }} image bytes: $size"
+          echo "${{ matrix.platform }} image MiB: $((size / 1024 / 1024))"
           # Guard the product's own promise: a tiny relay that grows past 32 MB
           # is no longer the thing this repo advertises.
           if [ "$size" -gt 33554432 ]; then echo "image exceeds 32 MiB budget"; exit 1; fi

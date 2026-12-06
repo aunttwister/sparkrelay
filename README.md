@@ -312,6 +312,24 @@ cycle, its token and its uptime into the critical path of every completion.
 | model provably not served | `404`, `model_absent`, refused before the wire |
 | `max_tokens` over cap | `400`, `invalid_request`, refused before the wire |
 
+## Deployment
+
+`deploy/docker-compose.example.yml` is the shape this runs in: same host as the
+engine, `mem_limit: 64m`, restart always, both credentials as read-only files.
+
+Three things bite on a first install, all of them checked in practice:
+
+1. **The image must be built for the engine's architecture.** DGX Spark is
+   `aarch64`; a default `docker build` on an x86 box produces an image that dies
+   with `exec format error`. Build with `--platform linux/arm64`, or natively on
+   the box. The Dockerfile cross-compiles via `$BUILDPLATFORM`/`$TARGETARCH`, so
+   this is a fast build, not an emulated one.
+2. **The container is `65534:65534`.** Secret files owned `root:root 0600` fail
+   with `permission denied` and the container restart-loops. `chown 65534:65534`
+   and `chmod 400`.
+3. **There is no healthcheck.** The image is `FROM scratch`, so there is no shell
+   for Docker to run one in. Probe `GET /healthz` from outside.
+
 ## Building
 
 ```bash

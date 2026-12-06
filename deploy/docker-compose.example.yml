@@ -1,0 +1,45 @@
+# Reference deployment: sparkRelay on the same host as the engine.
+#
+# Deliberate choices, each with a reason:
+#
+#   network_mode: host    the engine is on loopback, so the hot path stays a
+#                         loopback hop and the box needs no extra NAT/firewall
+#   mem_limit: 64m        measured 5-8 MiB. The cap is the promise, not the usage.
+#   no healthcheck        the image is FROM scratch, so there is no shell and no
+#                         curl for Docker to run. Liveness is GET /healthz.
+#   credentials as files  a flag lands in `ps` and in this file; an environment
+#                         variable still shows in `docker inspect`. A file
+#                         mounted read-only is visible only to the process.
+#
+# The container runs as 65534:65534 (nobody). The secret files must therefore be
+# owned by that uid and mode 0400 - root:root 0600 fails with "permission
+# denied" and the container restart-loops, which is the mistake this comment
+# exists to prevent.
+#
+#   install -d -m 700 /root/sparkrelay/secrets
+#   printf '%s' "$ENGINE_KEY" > /root/sparkrelay/secrets/engine.key
+#   printf '%s' "$RELAY_CLIENT_KEY" > /root/sparkrelay/secrets/clients
+#   chown 65534:65534 /root/sparkrelay/secrets/*
+#   chmod 400 /root/sparkrelay/secrets/*
+
+services:
+  sparkrelay:
+    image: sparkrelay:0.2.2
+    container_name: sparkrelay
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 64m
+    command:
+      - --listen=0.0.0.0:18301
+      - --backend=http://127.0.0.1:18300
+      - --host-metrics=http://127.0.0.1:9400/metrics
+      - --api-key-file=/run/secrets/engine_key
+      - --client-keys-file=/run/secrets/clients
+      - --memory-guard=off
+      - --trace
+    volumes:
+      - /root/sparkrelay/secrets/engine.key:/run/secrets/engine_key:ro
+      - /root/sparkrelay/secrets/clients:/run/secrets/clients:ro
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
