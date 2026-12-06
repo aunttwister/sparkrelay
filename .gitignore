@@ -1,0 +1,16 @@
+# binaries
+/sparkrelay
+/sparkrelay-*
+/dist/
+
+# local configuration
+.env
+.env.*
+!.env.example
+*.local
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

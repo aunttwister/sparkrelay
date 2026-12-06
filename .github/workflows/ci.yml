@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "unformatted files:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test -race -count=1 ./...
+
+      - name: build
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /dev/null .
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build --build-arg VERSION=ci -t sparkrelay:ci .
+      - name: report size
+        run: |
+          size=$(docker image inspect sparkrelay:ci --format '{{.Size}}')
+          echo "image bytes: $size"
+          echo "image MiB: $((size / 1024 / 1024))"
+          # Guard the product's own promise: a tiny relay that grows past 32 MB
+          # is no longer the thing this repo advertises.
+          if [ "$size" -gt 33554432 ]; then echo "image exceeds 32 MiB budget"; exit 1; fi

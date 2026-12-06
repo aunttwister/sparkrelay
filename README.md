@@ -1,0 +1,275 @@
+# sparkRelay
+
+A small, stateless relay that sits in front of a self-hosted inference engine and
+turns the engine's own refusals into **one published, versioned vocabulary** —
+plus a capacity endpoint callers can estimate from instead of guessing.
+
+One static binary. No runtime. No state. Under 20 MB of image and under 25 MiB of
+resident memory, including its metric sampler.
+
+```
+      client                     sparkRelay                    engine
+        │                            │                           │
+        ├── POST /v1/chat/completions ──▶ proxy ─────────────────▶│
+        │                            │                           │
+        │◀── 429 + X-ZGX-Refusal: max_inflight ──────────────────┤
+        │                            │                           │
+        ├── GET /v1/capacity ────────▶│  (answered from a 1 Hz
+        │◀── lanes, queue, prefill ───┤   in-memory snapshot)
+```
+
+## Why this exists
+
+Almost every self-hosted engine already knows exactly why it refused a request.
+But the reason usually arrives as **English prose in a JSON body**, so every
+consumer ends up pattern-matching sentences:
+
+```python
+if "too many model requests in progress" in body:   # breaks on any rewording
+    ...
+```
+
+One upstream rewording silently downgrades a capacity refusal into a generic
+`429`, which the caller retries, which stalls the request until its own timeout.
+The failure is invisible in logs and looks like slowness, not like a contract
+breach.
+
+sparkRelay replaces the sentence with a header:
+
+```
+X-ZGX-Refusal: max_inflight
+X-ZGX-Refusal-Dynamic: true
+Retry-After: 34
+X-ZGX-Relay-Version: 1.2.0
+```
+
+## The one rule
+
+> **Static facts → the relay MAY refuse. Dynamic pressure → the relay MUST NOT
+> synthesise a refusal.**
+
+* **Static** — is this model served here? is `max_tokens` over the configured
+  cap? Cheap, deterministic, free to check, and wrong answers are impossible.
+  The relay refuses these itself, before the request touches the wire.
+* **Dynamic** — are the slots full? is memory tight? is the queue deep? The
+  engine is the only authority. The relay **translates and annotates**; it never
+  invents a refusal from its own (by definition slightly stale) view.
+
+Get this wrong and you have two admission controllers on one resource, disagreeing
+with each other, with the second one always 5–15 seconds behind. That is worse
+than no relay at all.
+
+Consequence: sparkRelay is **not a scheduler**. It does not queue, order, batch,
+prioritise or hold requests. If you want a queue, put it in the caller, where the
+scheduling policy belongs.
+
+## Quick start
+
+```bash
+docker run -d --name sparkrelay \
+  -p 18301:18301 \
+  --memory 64m \
+  sparkrelay:latest \
+  --backend http://127.0.0.1:18300 \
+  --host-metrics http://127.0.0.1:9400/metrics
+```
+
+Point your client at `http://host:18301/v1` instead of the engine directly, and
+read `X-ZGX-Refusal` from any error response.
+
+```bash
+curl -s localhost:18301/v1/capacity | jq
+```
+
+## The vocabulary
+
+These ten classes are the public contract. A consumer that has never heard of a
+class still knows what to do with one, because **unknown classes mean "fail over,
+do not retry, do not queue"**.
+
+| class | meaning | HTTP | dynamic |
+|---|---|---|---|
+| `max_inflight` | engine is at its concurrency cap; work is running, this one was refused | 429 | yes |
+| `memory_pressure` | engine is shedding to reclaim memory | 503 | yes |
+| `admission_capacity` | engine's admission controller refused the request | 503 | yes |
+| `rate_limited` | per-key or per-second limit hit | 429 | yes |
+| `engine_draining` | engine is shutting down and refusing new work | 503 | yes |
+| `prompt_too_large` | request exceeds the model's context | 413 | no |
+| `model_absent` | model is not served by this endpoint | 404 | no |
+| `engine_unavailable` | relay could not reach the engine | 502 | no |
+| `invalid_request` | malformed, unauthorised, or over the configured cap | 400 | no |
+| `upstream_error` | the engine failed for a reason this relay does not classify | 502 | no |
+
+**`dynamic` is the field that matters to a caller.** A dynamic refusal means the
+condition may pass — waiting is a legitimate strategy, and `Retry-After` says for
+how long. A static refusal means waiting will never help.
+
+The distinction carries a non-obvious operational rule: **never queue on
+`memory_pressure`.** Full slots get better with waiting. Low memory gets worse,
+and the queue is itself additional pressure. Fail over instead.
+
+### Retry-After is computed, not constant
+
+A constant is wrong for almost every caller: a 5k-token request and a 209k-token
+request wait very different amounts of time behind the same queue depth.
+
+```
+rounds  = ceil((queue_depth + 1) / lanes)
+service = (queue rounds) × (mean observed request seconds)
+prefill = prompt_tokens / (measured prefill tokens per second)
+retry   = max(service, prefill), clamped to [1, --retry-after-max]
+```
+
+Prefill throughput is measured from the engine's own counters — prompt tokens per
+second *actually spent prefilling*, so idle time between requests does not dilute
+it. If the engine supplies its own `Retry-After`, the relay preserves it verbatim.
+
+`memory_pressure` deliberately returns a small constant: the engine is reclaiming
+bytes and cannot honestly predict when it will finish. Pretending to know would be
+worse than saying "shortly".
+
+## `GET /v1/capacity`
+
+What a caller needs to estimate a wait rather than discover one.
+
+```json
+{
+  "ok": true,
+  "relay":  { "version": "1.2.0", "snapshot_age_seconds": 0.4 },
+  "engine": {
+    "adapter": "tensorfold",
+    "running": 3,
+    "waiting": 0,
+    "lanes": { "total": 8, "free": 5 },
+    "kv":    { "available_tokens": 1200000, "capacity_tokens": 2000000 },
+    "prefill_tokens_per_second": 812.5,
+    "avg_request_seconds": 41.0,
+    "refusals": { "max_inflight_exceeded": 177, "memory_pressure": 0 }
+  },
+  "host": {
+    "mem_available_bytes": 7633014784,
+    "mem_total_bytes": 130663231488,
+    "mem_available_ratio": 0.0584,
+    "swap_free_bytes": 17060831232,
+    "source": "exporter"
+  },
+  "memory_guard": "off"
+}
+```
+
+Two deliberate choices:
+
+* **Unknown is `null`, never `0`.** A zero reads as "nothing available" and would
+  make a well-behaved caller refuse work the engine would happily accept.
+* **`memory_guard` reports the engine-side governor state** (`armed` / `off` /
+  `unknown`) so that configuration drift is visible from the caller instead of
+  silent. The relay cannot read the engine's environment, so this is a flag you
+  set to match reality — and it will be wrong out loud, in one obvious place.
+
+## Configuration
+
+Every endpoint is a flag. The binary makes no assumption about where it runs,
+what it fronts, or what that engine calls its metrics.
+
+| flag | default | meaning |
+|---|---|---|
+| `--listen` | `:18301` | address to listen on |
+| `--backend` | `http://127.0.0.1:18300` | engine base URL |
+| `--engine-metrics` | `<backend>/metrics` | engine metrics URL |
+| `--host-metrics` | *(unset)* | host exporter metrics URL; enables the `host` block |
+| `--adapter` | `auto` | `auto`, `tensorfold`, `vllm`, `openai` |
+| `--sample-interval` | `1s` | metrics sampling interval |
+| `--discovery-interval` | `60s` | how often to re-read the engine's model list |
+| `--response-header-timeout` | `0` | upstream header timeout; `0` disables (recommended) |
+| `--api-key` | *(unset)* | bearer token sent upstream; unset passes the caller's through |
+| `--max-body-bytes` | `8388608` | maximum request body size |
+| `--max-tokens-cap` | `0` | refuse `max_tokens` above this; `0` disables |
+| `--retry-after-max` | `120` | upper bound for a computed `Retry-After` |
+| `--memory-guard` | `unknown` | `armed` / `off` / `unknown`, reported by `/v1/capacity` |
+| `--trace` | `false` | log every refusal at info level |
+
+Other endpoints: `GET /healthz` (is the snapshot fresh?), `GET /metrics`
+(Prometheus: refusals by class, in-flight, upstream errors, snapshot age).
+
+## Adapters
+
+The relay's core knows no metric names. All of them live in `profile.go`, one
+block per engine, and `--adapter auto` picks the profile whose metric families
+actually appear in the scrape.
+
+| adapter | detects on |
+|---|---|
+| `tensorfold` | `tensorfold:requests_running`, `tensorfold:device_memory_bytes` |
+| `vllm` | `vllm:num_requests_running`, `vllm:gpu_cache_usage_perc` |
+| `openai` | fallback — classification and proxying still work, capacity is `null` |
+
+Adding an engine means adding one struct literal. Nothing else changes.
+
+## Design notes
+
+**The hot path never parses metrics.** A 1 Hz sampler folds the engine's and the
+exporter's metric endpoints into an in-memory `Snapshot`; a request reads that
+struct and otherwise only inspects headers and a bounded prefix of the body. Cost
+is therefore independent of traffic, and a slow or hanging scrape can never slow a
+completion.
+
+**A successful response is untouched.** `ModifyResponse` returns immediately for
+any status below 400, and the proxy streams with `FlushInterval: -1`. A healthy
+completion is byte-identical to talking to the engine directly — including SSE
+framing and chunk timing.
+
+**Fail closed.** If the engine is unreachable the caller gets
+`engine_unavailable` (502) within milliseconds, never a hang. A transport timeout
+that hangs is indistinguishable from a slow model, which is why it must not be
+this relay's default.
+
+**Prompt length is not pre-flighted.** Computing it honestly requires the model's
+tokenizer, which is the engine's job; shipping a tokenizer copy would put a large
+dependency on the hot path for a check the engine already performs. The engine
+emits `prompt_too_large`; the relay translates it.
+
+**Don't depend on a dashboard.** A UI that re-serves the metrics is a convenient
+consumer, not a provider. Putting one in the admission path imports its release
+cycle, its token and its uptime into the critical path of every completion.
+
+## Failure behaviour
+
+| situation | what the caller sees |
+|---|---|
+| engine healthy, request served | unmodified response, plus `X-SparkRelay-Version` |
+| engine refuses | engine's body verbatim, plus `X-ZGX-Refusal` and `Retry-After` |
+| engine unreachable | `502`, `X-ZGX-Refusal: engine_unavailable` |
+| relay's metric scrape fails | nothing — capacity fields go stale/`null`; requests unaffected |
+| model provably not served | `404`, `model_absent`, refused before the wire |
+| `max_tokens` over cap | `400`, `invalid_request`, refused before the wire |
+
+## Building
+
+```bash
+make test          # go vet + go test
+make image         # multi-stage build, scratch final image
+```
+
+Or directly:
+
+```bash
+docker build -t sparkrelay:dev .
+```
+
+Cross-compile for an ARM or amd64 target anywhere:
+
+```bash
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o sparkrelay-arm64 .
+```
+
+## Non-goals
+
+* It is not a queue, a scheduler, a load balancer, or a router.
+* It does not authenticate end users or manage per-consumer quotas (yet).
+* It does not cache, rewrite or retry anything.
+* It does not replace the engine's own admission control; it makes that control
+  legible.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
