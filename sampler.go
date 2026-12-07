@@ -33,9 +33,29 @@ type Snapshot struct {
 	PrefillTokensPerSecond float64
 	AvgRequestSeconds      float64
 
+	// ServiceSecondsP90 is the 90th percentile of finished-request latency,
+	// read from the engine's own histogram. The mean is the wrong instrument
+	// for a caller deciding how long to wait for a slot: measured on the Spark
+	// 2026-12-07, mean 2.3 s while 25 of 26 requests took up to 5 s, and a
+	// budget built on the mean produced five failovers that one second of
+	// patience would have avoided. Zero means "not measured".
+	ServiceSecondsP90 float64
+
 	Refusals        map[string]float64
 	Failures        map[string]float64
 	WaitingByReason map[string]float64
+
+	// AdmissionRefusalAt is when the engine last REFUSED a request at its
+	// admission gate (max_inflight, admission capacity, or engine_busy).
+	//
+	// This is the only evidence a relay can have that "lanes are free" is not
+	// the same fact as "this request will be served". Measured on the Spark
+	// 2026-12-07: six concurrent streams against --max-inflight 4, two were
+	// refused 429 while the engine reported 8 of 8 lanes free — the lane gauge
+	// described a limit that was not the binding one. A caller deciding whether
+	// to wait must be told about the gate that actually refused, so the relay
+	// remembers the moment it happened rather than inferring one from lanes.
+	AdmissionRefusalAt time.Time
 
 	HasHost       bool
 	HostMemAvail  float64
@@ -59,6 +79,9 @@ type Sampler struct {
 	prevSecs   float64
 	prevAt     time.Time
 
+	// previous refusal counts, so a rise can be timestamped
+	prevRefusals map[string]float64
+
 	modelsMu   sync.RWMutex
 	models     map[string]bool
 	modelsSeen time.Time
@@ -76,7 +99,8 @@ func NewSampler(cfg Config, log *slog.Logger) *Sampler {
 				MaxIdleConnsPerHost: 2,
 			},
 		},
-		models: map[string]bool{},
+		models:       map[string]bool{},
+		prevRefusals: map[string]float64{},
 		snap: Snapshot{
 			Refusals:        map[string]float64{},
 			Failures:        map[string]float64{},
@@ -208,7 +232,21 @@ func (s *Sampler) applyEngine(samples []Sample, p Profile) {
 		s.snap.HasKV = true
 	}
 
+	prevRefusals := s.prevRefusals
 	s.snap.Refusals = refusalCounts(samples, p.Refusals)
+	// Which admission refusals are new since the previous scrape? The engine's
+	// counters are monotonic, so a rise between two samples happened inside the
+	// last sample interval — that timestamp is what makes "admission was closed
+	// a moment ago" a measurement instead of a guess.
+	for class, value := range s.snap.Refusals {
+		if !isAdmissionClass(class) {
+			continue
+		}
+		if was, ok := prevRefusals[class]; ok && value > was {
+			s.snap.AdmissionRefusalAt = now
+		}
+	}
+	s.prevRefusals = s.snap.Refusals
 	s.snap.Failures = refusalCounts(samples, p.Failures)
 	if p.WaitingByReason != "" {
 		s.snap.WaitingByReason = refusalCounts(samples, p.WaitingByReason)
@@ -249,6 +287,17 @@ func (s *Sampler) applyEngine(samples []Sample, p Profile) {
 		}
 	}
 
+	if len(p.LatencyBuckets) > 0 {
+		// Prefer the tail of the real distribution. Each name is tried in
+		// order, so an engine that publishes only one of the two histogram
+		// spellings still answers.
+		for _, name := range p.LatencyBuckets {
+			if v, ok := histogramQuantile(samples, []string{name}, serviceQuantile); ok && v > 0 {
+				s.snap.ServiceSecondsP90 = v
+				break
+			}
+		}
+	}
 	if sum, ok := firstValue(samples, p.LatencySum...); ok {
 		if cnt, ok2 := firstValue(samples, p.LatencyCount...); ok2 && cnt > 0 {
 			s.snap.AvgRequestSeconds = sum / cnt
@@ -391,4 +440,16 @@ func copyMap(in map[string]float64) map[string]float64 {
 		out[k] = v
 	}
 	return out
+}
+
+// isAdmissionClass names the refusals that mean "the engine would not take this
+// request yet", as opposed to "the engine cannot ever serve this request". Only
+// the former makes waiting worthwhile.
+func isAdmissionClass(class string) bool {
+	switch class {
+	case "max_inflight_exceeded", "max_inflight_per_key_exceeded",
+		"admission_capacity_exceeded", "engine_busy", "requests_per_second_exceeded":
+		return true
+	}
+	return false
 }

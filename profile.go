@@ -15,19 +15,23 @@ type Profile struct {
 	// scrape. auto-detection picks the profile with the most matches.
 	Detectors []string
 
-	Running         []string // gauge: requests being served now
-	Waiting         []string // gauge: requests queued by the engine
-	LanesTotal      []string // gauge: engine's admission/concurrency limit
-	LanesFree       []string // gauge: slots free right now
-	KVAvail         []string // gauge: KV cache tokens available
-	KVCapacity      []string // gauge: KV cache tokens total
-	PrefillTokens   []string // counter: prompt tokens processed
-	PrefillSecs     []string // counter: seconds spent in prefill
-	LatencySum      []string // counter: request latency seconds, sum
-	LatencyCount    []string // counter: request latency seconds, count
-	Refusals        string   // counter with a reason label
-	Failures        string   // counter with a reason label
-	WaitingByReason string   // gauge with a reason label
+	Running       []string // gauge: requests being served now
+	Waiting       []string // gauge: requests queued by the engine
+	LanesTotal    []string // gauge: engine's admission/concurrency limit
+	LanesFree     []string // gauge: slots free right now
+	KVAvail       []string // gauge: KV cache tokens available
+	KVCapacity    []string // gauge: KV cache tokens total
+	PrefillTokens []string // counter: prompt tokens processed
+	PrefillSecs   []string // counter: seconds spent in prefill
+	LatencySum    []string // counter: request latency seconds, sum
+	LatencyCount  []string // counter: request latency seconds, count
+	// LatencyBuckets names the histogram whose cumulative buckets carry the
+	// request-latency distribution. The mean cannot answer "how long is a slot
+	// held in the tail", and the tail is what a waiting caller must budget for.
+	LatencyBuckets  []string
+	Refusals        string // counter with a reason label
+	Failures        string // counter with a reason label
+	WaitingByReason string // gauge with a reason label
 }
 
 // Profiles is the registry. Order matters only for tie-breaking in auto mode.
@@ -50,20 +54,22 @@ var Profiles = []Profile{
 		PrefillSecs:     []string{"tensorfold:request_prefill_seconds_sum", "tensorfold:prefill_busy_seconds_total"},
 		LatencySum:      []string{"tensorfold:request_latency_seconds_sum", "tensorfold:e2e_request_latency_seconds_sum"},
 		LatencyCount:    []string{"tensorfold:request_latency_seconds_count", "tensorfold:e2e_request_latency_seconds_count"},
+		LatencyBuckets:  []string{"tensorfold:e2e_request_latency_seconds", "tensorfold:request_latency_seconds"},
 		WaitingByReason: "tensorfold:requests_waiting_by_reason",
 		Refusals:        "tensorfold:request_refusals_total",
 		Failures:        "tensorfold:request_failures_total",
 	},
 	{
-		Name:          "vllm",
-		Detectors:     []string{"vllm:num_requests_running", "vllm:gpu_cache_usage_perc"},
-		Running:       []string{"vllm:num_requests_running"},
-		Waiting:       []string{"vllm:num_requests_waiting"},
-		PrefillTokens: []string{"vllm:prompt_tokens_total"},
-		PrefillSecs:   []string{"vllm:request_prefill_time_seconds_sum"},
-		LatencySum:    []string{"vllm:e2e_request_latency_seconds_sum"},
-		LatencyCount:  []string{"vllm:e2e_request_latency_seconds_count"},
-		Refusals:      "vllm:request_refusals_total",
+		Name:           "vllm",
+		Detectors:      []string{"vllm:num_requests_running", "vllm:gpu_cache_usage_perc"},
+		Running:        []string{"vllm:num_requests_running"},
+		Waiting:        []string{"vllm:num_requests_waiting"},
+		PrefillTokens:  []string{"vllm:prompt_tokens_total"},
+		PrefillSecs:    []string{"vllm:request_prefill_time_seconds_sum"},
+		LatencySum:     []string{"vllm:e2e_request_latency_seconds_sum"},
+		LatencyCount:   []string{"vllm:e2e_request_latency_seconds_count"},
+		LatencyBuckets: []string{"vllm:e2e_request_latency_seconds"},
+		Refusals:       "vllm:request_refusals_total",
 	},
 	{
 		// Anything else: the relay still classifies refusals from response

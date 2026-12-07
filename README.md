@@ -142,7 +142,7 @@ What a caller needs to estimate a wait rather than discover one.
 ```json
 {
   "ok": true,
-  "relay":  { "version": "1.2.0", "snapshot_age_seconds": 0.4 },
+  "relay":  { "version": "0.2.6", "snapshot_age_seconds": 0.4 },
   "engine": {
     "adapter": "tensorfold",
     "running": 3,
@@ -151,6 +151,7 @@ What a caller needs to estimate a wait rather than discover one.
     "kv":    { "available_tokens": 1200000, "capacity_tokens": 2000000 },
     "prefill_tokens_per_second": 812.5,
     "avg_request_seconds": 41.0,
+    "service_seconds_p90": 47.5,
     "refusals": { "max_inflight_exceeded": 177, "memory_pressure": 0 }
   },
   "host": {
@@ -160,8 +161,9 @@ What a caller needs to estimate a wait rather than discover one.
     "swap_free_bytes": 17060831232,
     "source": "exporter"
   },
-  "memory_guard_declared": "off",
-  "memory_pressure_observed": 0
+  "memory_guard_declared": "armed",
+  "memory_pressure_observed": 0,
+  "estimated_wait_seconds": 0
 }
 ```
 
@@ -169,6 +171,19 @@ Three deliberate choices:
 
 * **Unknown is `null`, never `0`.** A zero reads as "nothing available" and would
   make a well-behaved caller refuse work the engine would happily accept.
+* **The estimate uses the tail, not the mean.** `service_seconds_p90` is read
+  from the engine's own latency histogram. Measured on the Spark 2026-12-07: mean
+  2.3 s, p90 near 5 s, and a caller that budgeted the mean gave up while slots
+  were still held — one second of patience would have avoided the failover. An
+  engine that publishes only sums and counts gets `null` here and the mean is
+  used as the fallback; nothing is invented.
+* **A free lane is not a free admission.** `estimated_wait_seconds` is `0` only
+  when nothing is queued AND the engine's admission gate has not refused a
+  request in the last 15 s. With `--max-inflight 4` and 8 lanes, six concurrent
+  streams produced two 429s while the engine reported 8 of 8 lanes free: the lane
+  gauge described a limit that was not the binding one. The relay timestamps
+  every admission refusal it samples and reports one service time while the gate
+  is still closed.
 * **Declared and observed are two different fields.** `memory_guard_declared` is
   what the operator told the relay at startup (`--memory-guard`); a relay started
   with `armed` keeps saying so after the governor is switched off underneath it.
