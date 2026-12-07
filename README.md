@@ -215,7 +215,7 @@ what it fronts, or what that engine calls its metrics.
 | `--response-header-timeout` | `0` | upstream header timeout; `0` disables (recommended) |
 | `--api-key` | *(unset)* | credential the relay presents to the engine |
 | `--client-key` | *(unset)* | key a caller may present; repeatable, enables inbound auth |
-| `--client-keys-file` | *(unset)* | file of caller keys, one per line, `#` comments |
+| `--client-keys-file` | *(unset)* | file of caller keys, one per line; `# name: <label>` names the next key |
 | `--protect-read` | `false` | require a key for `/v1/capacity` and `/metrics` too |
 | `--max-body-bytes` | `8388608` | maximum request body size |
 | `--max-tokens-cap` | `0` | refuse `max_tokens` above this; `0` disables |
@@ -249,9 +249,40 @@ Both header shapes are accepted from callers, because the ecosystems disagree:
 unrecognised `Authorization` header as valid would be authentication by header
 presence.
 
+### One key per consumer, with a name
+
+A key file may name each caller, and should:
+
+```
+# name: lcp
+<key>
+
+# name: dashboard
+<key>
+
+# or on one line:
+probe: <key>
+```
+
+A bare key still works and is named after its own hash (`key-1a2b3c4d`), so a
+file written before labels existed loads unchanged and gains a stable identity.
+
+**Why the name matters.** Without one the relay knows only "this key is valid",
+which cannot answer the two questions asked during an incident: *which* consumer
+is producing this load, and *can I revoke just that one*? A revoke used to break
+every consumer at once, and one misbehaving client looked exactly like general
+traffic. With labels, `sparkrelay_requests_by_consumer_total{consumer="lcp"}`
+separates them, and the startup log lists the names it will accept.
+
+The label is metadata, never a credential — it is not hashed and admits nothing
+by itself. A key that is configured but has never called is deliberately **absent**
+from the metric: that absence is the signal that the credential is unused and safe
+to revoke.
+
 Keys are stored as SHA-256 digests and compared with `subtle.ConstantTimeCompare`,
 so comparison time does not depend on how much of the key matched, and the
-plaintext is not retained in memory. `/healthz` stays public — a probe that needs
+plaintext is not retained in memory. Every configured key is compared even after a
+match, so the number of comparisons does not reveal which one won. `/healthz` stays public — a probe that needs
 a credential gets its credential copied everywhere. `/v1/capacity` and `/metrics`
 stay public by default because they carry no credential and aggregating them is
 what monitoring does; `--protect-read` closes them.

@@ -21,7 +21,7 @@ type Config struct {
 	ResponseHeaderTimeout time.Duration
 	APIKey                string
 	APIKeyFile            string
-	ClientKeys            []string
+	ClientKeys            []ClientKey
 	ClientKeysFile        string
 	ProtectRead           bool
 	MaxBodyBytes          int64

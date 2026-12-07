@@ -11,7 +11,11 @@ import (
 const testKey = "test-key-0123456789abcdef"
 
 func keyedConfig(keys ...string) func(*Config) {
-	return func(c *Config) { c.ClientKeys = keys }
+	return func(c *Config) {
+		for _, k := range keys {
+			c.ClientKeys = append(c.ClientKeys, ClientKey{Key: k})
+		}
+	}
 }
 
 // echoBackend answers 200 and records the credential headers it was given, so a
@@ -176,7 +180,7 @@ func TestReadEndpointsArePublicByDefaultAndProtectable(t *testing.T) {
 	}
 
 	closed, _ := newTestRelay(t, echoBackend(nil), func(c *Config) {
-		c.ClientKeys = []string{testKey}
+		c.ClientKeys = []ClientKey{{Key: testKey}}
 		c.ProtectRead = true
 	})
 	rec = httptest.NewRecorder()
@@ -196,7 +200,7 @@ func TestReadEndpointsArePublicByDefaultAndProtectable(t *testing.T) {
 func TestCallerCredentialNeverReachesTheEngine(t *testing.T) {
 	var seen http.Header
 	r, _ := newTestRelay(t, echoBackend(&seen), func(c *Config) {
-		c.ClientKeys = []string{testKey}
+		c.ClientKeys = []ClientKey{{Key: testKey}}
 		c.APIKey = "upstream-engine-key"
 	})
 	rec := post(t, r, "X-Api-Key", testKey)
@@ -294,7 +298,7 @@ func TestModelCatalogueIsReadableWithoutAKey(t *testing.T) {
 
 	// --protect-read closes the catalogue too.
 	closed, _ := newTestRelay(t, backend, func(c *Config) {
-		c.ClientKeys = []string{testKey}
+		c.ClientKeys = []ClientKey{{Key: testKey}}
 		c.ProtectRead = true
 	})
 	rec = httptest.NewRecorder()

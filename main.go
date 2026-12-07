@@ -47,7 +47,7 @@ func main() {
 	flag.StringVar(&cfg.APIKeyFile, "api-key-file", "",
 		"file holding the engine credential, read once at startup (0600, mounted read-only)")
 	flag.Func("client-key", "key a caller may present (repeatable); enables inbound authentication",
-		func(v string) error { cfg.ClientKeys = append(cfg.ClientKeys, v); return nil })
+		func(v string) error { cfg.ClientKeys = append(cfg.ClientKeys, ClientKey{Key: v}); return nil })
 	flag.StringVar(&cfg.ClientKeysFile, "client-keys-file", "",
 		"file of caller keys, one per line, # comments; combined with -client-key and SPARKRELAY_CLIENT_KEYS")
 	flag.BoolVar(&cfg.ProtectRead, "protect-read", false,
@@ -133,6 +133,7 @@ func main() {
 	log.Info("sparkRelay listening",
 		"addr", cfg.Listen, "backend", cfg.Backend, "adapter", cfg.Adapter,
 		"version", Version, "caller_keys", relay.auth.Count(),
+		"consumers", relay.auth.Labels(),
 		"read_endpoints_protected", cfg.ProtectRead)
 
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

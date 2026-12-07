@@ -48,6 +48,12 @@ type Relay struct {
 	requests      atomic.Int64
 	upstreamFails atomic.Int64
 	preflightHits atomic.Int64
+
+	// consumer is the set of caller names seen, with request counts. A relay
+	// shared by several consumers needs this to answer "who is this load?" —
+	// without it a single misbehaving client is indistinguishable from general
+	// volume, and a revoke has to hit everyone.
+	consumers sync.Map // string -> *int64
 }
 
 // NewRelay builds the handler.
@@ -62,7 +68,7 @@ func NewRelay(cfg Config, sampler *Sampler, log *slog.Logger) (*Relay, error) {
 		sampler: sampler,
 		log:     log,
 		backend: target,
-		auth:    NewAuthenticator(cfg.ClientKeys),
+		auth:    NewAuthenticatorWithLabels(cfg.ClientKeys),
 	}
 
 	r.proxy = &httputil.ReverseProxy{
@@ -100,10 +106,17 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// never in this set.
 	readOnly := req.URL.Path == "/metrics" || req.URL.Path == "/v1/capacity" ||
 		(req.Method == http.MethodGet && req.URL.Path == "/v1/models")
+	// The consumer name, once known, rides the request so refusals and the
+	// access log can name who was refused rather than only that someone was.
+	consumer := "anonymous"
 	if r.auth.Enabled() && (!readOnly || r.cfg.ProtectRead) {
-		if !r.auth.Check(req) {
+		label, ok := r.auth.Identify(req)
+		if !ok {
 			r.unauthorized(w, req)
 			return
+		}
+		if label != "" {
+			consumer = label
 		}
 	}
 
@@ -117,6 +130,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.requests.Add(1)
+	r.countConsumer(consumer)
+	req = req.WithContext(context.WithValue(req.Context(), ctxConsumer, consumer))
 
 	if class, detail, ok := r.preflight(req); !ok {
 		r.refuse(w, class, detail, nil)
@@ -302,6 +317,15 @@ func (r *Relay) count(c Class) {
 	atomic.AddInt64(v.(*int64), 1)
 }
 
+// countConsumer records one request against the caller that made it.
+func (r *Relay) countConsumer(name string) {
+	if name == "" {
+		name = "anonymous"
+	}
+	v, _ := r.consumers.LoadOrStore(name, new(int64))
+	atomic.AddInt64(v.(*int64), 1)
+}
+
 func (r *Relay) healthz(w http.ResponseWriter) {
 	snap := r.sampler.Snapshot()
 	stale := time.Since(snap.At) > 4*r.cfg.SampleInterval
@@ -338,6 +362,16 @@ func (r *Relay) selfMetrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "sparkrelay_auth_keys %d\n", r.auth.Count())
 	fmt.Fprintf(w, "# HELP sparkrelay_requests_total Requests received.\n# TYPE sparkrelay_requests_total counter\n")
 	fmt.Fprintf(w, "sparkrelay_requests_total %d\n", r.requests.Load())
+	// Per-consumer volume, so one noisy caller is visible as itself rather than
+	// as general load. Emitted only for names actually seen — a configured key
+	// that has never called is absent, which is the useful signal (it means the
+	// credential is unused and can be revoked).
+	fmt.Fprintf(w, "# HELP sparkrelay_requests_by_consumer_total Requests received, by authenticated caller.\n# TYPE sparkrelay_requests_by_consumer_total counter\n")
+	r.consumers.Range(func(k, v any) bool {
+		fmt.Fprintf(w, "sparkrelay_requests_by_consumer_total{consumer=%q} %d\n",
+			k.(string), atomic.LoadInt64(v.(*int64)))
+		return true
+	})
 	fmt.Fprintf(w, "# HELP sparkrelay_inflight Requests in flight.\n# TYPE sparkrelay_inflight gauge\n")
 	fmt.Fprintf(w, "sparkrelay_inflight %d\n", r.inflight.Load())
 	fmt.Fprintf(w, "# HELP sparkrelay_upstream_errors_total Upstream transport failures.\n# TYPE sparkrelay_upstream_errors_total counter\n")
@@ -361,6 +395,11 @@ func boolFloat(b bool) string {
 type ctxKey string
 
 const ctxPromptTokens ctxKey = "sparkrelay.prompt_tokens"
+
+// ctxConsumer carries the name of the caller that authenticated, for logs and
+// metrics. "anonymous" when the gate is open, because a missing name is a fact
+// about configuration, not about the caller.
+const ctxConsumer ctxKey = "sparkrelay.consumer"
 
 // estimatePromptTokens is a cheap character-based estimate, used only to make
 // Retry-After scale with the request. It is never used to refuse anything: an
